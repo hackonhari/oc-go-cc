@@ -77,6 +77,11 @@ func (h *StreamHandler) ProxyStream(
 	currentToolIndex := -1
 	// Some providers omit tool_call.index on later tools; fall back on tool-call id.
 	lastToolCallID := ""
+	// The stop reason and usage come from upstream chunks. Providers often send
+	// finish_reason and usage in separate chunks (a trailing usage chunk with
+	// choices: []), so message_delta is written once at end of stream.
+	stopReason := ""
+	var usage *types.Usage
 
 	// Read in larger chunks for efficiency, then parse lines
 	readBuf := make([]byte, 4096)
@@ -100,7 +105,7 @@ func (h *StreamHandler) ProxyStream(
 					lineBuf.Reset()
 
 					// Process complete line
-					if err := h.processSSELine(w, flusher, line, &contentIndex, &contentStarted, &reasoningStarted, &toolUseStarted, &currentToolIndex, &lastToolCallID, originalModel); err != nil {
+					if err := h.processSSELine(w, flusher, line, &contentIndex, &contentStarted, &reasoningStarted, &toolUseStarted, &currentToolIndex, &lastToolCallID, &stopReason, &usage, originalModel); err != nil {
 						return err
 					}
 				} else {
@@ -113,7 +118,7 @@ func (h *StreamHandler) ProxyStream(
 			// Process any remaining data in buffer
 			if lineBuf.Len() > 0 {
 				line := lineBuf.String()
-				if err := h.processSSELine(w, flusher, line, &contentIndex, &contentStarted, &reasoningStarted, &toolUseStarted, &currentToolIndex, &lastToolCallID, originalModel); err != nil {
+				if err := h.processSSELine(w, flusher, line, &contentIndex, &contentStarted, &reasoningStarted, &toolUseStarted, &currentToolIndex, &lastToolCallID, &stopReason, &usage, originalModel); err != nil {
 					return err
 				}
 			}
@@ -123,6 +128,35 @@ func (h *StreamHandler) ProxyStream(
 			return fmt.Errorf("failed to read stream: %w", err)
 		}
 	}
+
+	// Safety net: close any content block still open at end of stream.
+	// A provider may end the stream without a finish_reason chunk, and Anthropic
+	// clients reject streams that skip content_block_stop.
+	if contentStarted || reasoningStarted || toolUseStarted {
+		if err := closeContentBlock(w, &contentIndex, reasoningStarted); err != nil {
+			return ErrClientDisconnected
+		}
+		contentStarted = false
+		reasoningStarted = false
+		toolUseStarted = false
+	}
+
+	// Emit message_delta with the final stop_reason and usage.
+	// It must come after the last content_block_stop and before message_stop.
+	if stopReason == "" {
+		stopReason = "end_turn"
+	}
+	msgDelta := types.MessageEvent{
+		Type: "message_delta",
+		Delta: &types.Delta{
+			StopReason: stopReason,
+		},
+		Usage: usage,
+	}
+	if err := writeSSEEvent(w, msgDelta); err != nil {
+		return ErrClientDisconnected
+	}
+	flusher.Flush()
 
 	// Send message_stop event to signal stream completion.
 	stopEvent := types.MessageEvent{
@@ -148,6 +182,8 @@ func (h *StreamHandler) processSSELine(
 	toolUseStarted *bool,
 	currentToolIndex *int,
 	lastToolCallID *string,
+	stopReason *string,
+	usage **types.Usage,
 	originalModel string,
 ) error {
 	line = strings.TrimSpace(line)
@@ -173,13 +209,21 @@ func (h *StreamHandler) processSSELine(
 		return nil
 	}
 
+	// Capture usage from any chunk, including trailing usage-only chunks
+	// that carry no choices (choices: []).
+	recordUsage(data, usage)
+
+	// A non-null finish_reason marks the final content chunk.
+	hasFinishReason := strings.Contains(data, `"finish_reason":`) && !strings.Contains(data, `"finish_reason":null`)
+
 	// Fast path: check if this is a content chunk without full JSON parsing.
 	// Skip the fast path when reasoning_content is also present in the same
 	// chunk — falling through to JSON parsing ensures both fields are handled
 	// correctly. Otherwise reasoning_content gets silently dropped, and on the
 	// next turn DeepSeek rejects the request with:
 	//   "The reasoning_content in the thinking mode must be passed back to the API."
-	if !strings.Contains(data, `"reasoning_content"`) && !strings.Contains(data, `"reasoning":`) {
+	// Skip it for tool_calls too, so tool deltas are never dropped.
+	if !strings.Contains(data, `"reasoning_content"`) && !strings.Contains(data, `"reasoning":`) && !strings.Contains(data, `"tool_calls"`) {
 		if idx := strings.Index(data, `"delta":{"content":"`); idx != -1 {
 			// Extract content directly
 			start := idx + len(`"delta":{"content":"`)
@@ -238,53 +282,25 @@ func (h *StreamHandler) processSSELine(
 					}
 					flusher.Flush()
 				}
+				// Some providers (e.g. subq-savant) put finish_reason on the same
+				// chunk as the final text delta. Handle it here so the stream
+				// still closes the block and records the stop reason.
+				if hasFinishReason {
+					return h.finishStream(w, contentIndex, contentStarted, reasoningStarted, toolUseStarted, extractFinishReason(data), stopReason)
+				}
 				return nil
 			}
 		}
 	}
 
-	// Check for finish_reason — close blocks and emit message_delta.
+	// Check for finish_reason — close blocks and record the stop reason.
 	// IMPORTANT: do not take this string fast-path when this same SSE line also
 	// carries tool_calls or reasoning_content. Those must be processed via JSON
 	// unmarshaling below; otherwise the last chunk can drop final tool deltas
 	// (breaking the 2nd+ parallel tool) or lose reasoning tokens.
-	if strings.Contains(data, `"finish_reason":`) && !strings.Contains(data, `"finish_reason":null`) &&
+	if hasFinishReason &&
 		!strings.Contains(data, `"tool_calls"`) && !strings.Contains(data, `"reasoning_content"`) && !strings.Contains(data, `"reasoning":`) {
-		// Close any open content block (reasoning, text, or tool_use).
-		// Thinking blocks must emit signature_delta before content_block_stop.
-		if *contentStarted || *reasoningStarted || *toolUseStarted {
-			if err := closeContentBlock(w, contentIndex, *reasoningStarted); err != nil {
-				return ErrClientDisconnected
-			}
-			*contentStarted = false
-			*reasoningStarted = false
-			*toolUseStarted = false
-		}
-
-		// Map OpenAI finish_reason to Anthropic stop_reason. The fast-path needs
-		// this for chunks that contain only finish_reason metadata (no full JSON
-		// parse). tool_calls → tool_use is the most important mapping; without
-		// it, Claude Code may not realize the assistant invoked a tool.
-		stopReason := "end_turn"
-		if strings.Contains(data, `"finish_reason":"tool_calls"`) {
-			stopReason = "tool_use"
-		} else if strings.Contains(data, `"finish_reason":"length"`) {
-			stopReason = "max_tokens"
-		} else if strings.Contains(data, `"finish_reason":"stop"`) {
-			stopReason = "end_turn"
-		}
-
-		msgDelta := types.MessageEvent{
-			Type: "message_delta",
-			Delta: &types.Delta{
-				StopReason: stopReason,
-			},
-		}
-		if err := writeSSEEvent(w, msgDelta); err != nil {
-			return ErrClientDisconnected
-		}
-		flusher.Flush()
-		return nil
+		return h.finishStream(w, contentIndex, contentStarted, reasoningStarted, toolUseStarted, extractFinishReason(data), stopReason)
 	}
 
 	// For tool calls and other complex cases, fall back to full JSON parsing
@@ -467,41 +483,69 @@ func (h *StreamHandler) processSSELine(
 
 	// Handle finish reason
 	if choice.FinishReason != "" {
-		// Close any open content block (reasoning, text, or tool_use).
-		// Thinking blocks must emit signature_delta before content_block_stop.
-		if *contentStarted || *reasoningStarted || *toolUseStarted {
-			if err := closeContentBlock(w, contentIndex, *reasoningStarted); err != nil {
-				return ErrClientDisconnected
-			}
-			*contentStarted = false
-			*reasoningStarted = false
-			*toolUseStarted = false
-		}
-
-		var usage *types.Usage
-		if chunk.Usage != nil {
-			usage = &types.Usage{
-				InputTokens:              chunk.Usage.PromptTokens,
-				OutputTokens:             chunk.Usage.CompletionTokens,
-				CacheCreationInputTokens: chunk.Usage.PromptCacheMissTokens,
-				CacheReadInputTokens:     chunk.Usage.PromptCacheHitTokens,
-			}
-		}
-
-		msgDelta := types.MessageEvent{
-			Type: "message_delta",
-			Delta: &types.Delta{
-				StopReason: h.responseTransformer.mapFinishReason(choice.FinishReason),
-			},
-			Usage: usage,
-		}
-		if err := writeSSEEvent(w, msgDelta); err != nil {
-			return ErrClientDisconnected
-		}
-		flusher.Flush()
+		return h.finishStream(w, contentIndex, contentStarted, reasoningStarted, toolUseStarted, choice.FinishReason, stopReason)
 	}
 
 	return nil
+}
+
+// finishStream closes any open content block and records the Anthropic stop
+// reason. The final message_delta is written once by ProxyStream at end of
+// stream, so a trailing usage-only chunk is included.
+func (h *StreamHandler) finishStream(
+	w http.ResponseWriter,
+	contentIndex *int,
+	contentStarted *bool,
+	reasoningStarted *bool,
+	toolUseStarted *bool,
+	finishReason string,
+	stopReason *string,
+) error {
+	// Thinking blocks must emit signature_delta before content_block_stop.
+	if *contentStarted || *reasoningStarted || *toolUseStarted {
+		if err := closeContentBlock(w, contentIndex, *reasoningStarted); err != nil {
+			return ErrClientDisconnected
+		}
+		*contentStarted = false
+		*reasoningStarted = false
+		*toolUseStarted = false
+	}
+	*stopReason = h.responseTransformer.mapFinishReason(finishReason)
+	return nil
+}
+
+// extractFinishReason reads the finish_reason string from an SSE data payload.
+// Returns an empty string when no non-null finish_reason is present.
+func extractFinishReason(data string) string {
+	marker := `"finish_reason":"`
+	idx := strings.Index(data, marker)
+	if idx == -1 {
+		return ""
+	}
+	start := idx + len(marker)
+	end := strings.Index(data[start:], `"`)
+	if end == -1 {
+		return ""
+	}
+	return data[start : start+end]
+}
+
+// recordUsage extracts usage from a chunk payload and stores it for the final
+// message_delta. Trailing usage-only chunks (choices: []) are handled too.
+func recordUsage(data string, usage **types.Usage) {
+	if !strings.Contains(data, `"usage":`) || strings.Contains(data, `"usage":null`) {
+		return
+	}
+	var chunk types.ChatCompletionChunk
+	if err := json.Unmarshal([]byte(data), &chunk); err != nil || chunk.Usage == nil {
+		return
+	}
+	*usage = &types.Usage{
+		InputTokens:              chunk.Usage.PromptTokens,
+		OutputTokens:             chunk.Usage.CompletionTokens,
+		CacheCreationInputTokens: chunk.Usage.PromptCacheMissTokens,
+		CacheReadInputTokens:     chunk.Usage.PromptCacheHitTokens,
+	}
 }
 
 // closeContentBlock emits the correct closing sequence for a content block.

@@ -466,6 +466,86 @@ func TestProxyStream_FinishReasonSameLineAsTwoToolCalls(t *testing.T) {
 	}
 }
 
+// Regression: subq-savant sends finish_reason on the same chunk as the final
+// text delta, then a trailing usage-only chunk with choices: []. The stream
+// must still close the text block and emit message_delta with the usage.
+func TestProxyStream_FinishReasonOnContentChunkWithTrailingUsage(t *testing.T) {
+	handler := NewStreamHandler()
+	w := newMockResponseWriter()
+	body := sseLines(
+		`{"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}`,
+		`{"choices":[{"delta":{"content":"!"},"finish_reason":"length"}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":103,"completion_tokens":32,"total_tokens":135}}`,
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := handler.ProxyStream(w, body, "subquadratic/subq-savant-1.5", ctx); err != nil {
+		t.Fatalf("ProxyStream error: %v", err)
+	}
+
+	events := parseSSEEvents(t, w.buf.String())
+
+	// message_start, content_block_start, 2x text_delta, content_block_stop,
+	// message_delta, message_stop = 7
+	if len(events) != 7 {
+		t.Fatalf("expected 7 events, got %d: %+v", len(events), events)
+	}
+	if events[4].Type != "content_block_stop" {
+		t.Errorf("event[4].Type = %q, want content_block_stop", events[4].Type)
+	}
+	if events[5].Type != "message_delta" {
+		t.Fatalf("event[5].Type = %q, want message_delta", events[5].Type)
+	}
+	if events[5].Delta == nil || events[5].Delta.StopReason != "max_tokens" {
+		t.Errorf("message_delta.Delta = %+v, want stop_reason max_tokens", events[5].Delta)
+	}
+	if events[5].Usage == nil {
+		t.Fatal("message_delta.Usage is nil, want trailing usage")
+	}
+	if events[5].Usage.InputTokens != 103 || events[5].Usage.OutputTokens != 32 {
+		t.Errorf("message_delta.Usage = %+v, want input 103 output 32", events[5].Usage)
+	}
+	if events[6].Type != "message_stop" {
+		t.Errorf("event[6].Type = %q, want message_stop", events[6].Type)
+	}
+}
+
+// Regression: a stream that ends at EOF with no finish_reason chunk must still
+// close the open content block and emit message_delta before message_stop.
+func TestProxyStream_EOFWithoutFinishReasonClosesStream(t *testing.T) {
+	handler := NewStreamHandler()
+	w := newMockResponseWriter()
+	body := sseLines(
+		`{"choices":[{"delta":{"content":"Hello"}}]}`,
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := handler.ProxyStream(w, body, "subquadratic/subq-savant-1.5", ctx); err != nil {
+		t.Fatalf("ProxyStream error: %v", err)
+	}
+
+	events := parseSSEEvents(t, w.buf.String())
+
+	// message_start, content_block_start, text_delta, content_block_stop,
+	// message_delta, message_stop = 6
+	if len(events) != 6 {
+		t.Fatalf("expected 6 events, got %d: %+v", len(events), events)
+	}
+	if events[3].Type != "content_block_stop" {
+		t.Errorf("event[3].Type = %q, want content_block_stop", events[3].Type)
+	}
+	if events[4].Type != "message_delta" || events[4].Delta == nil || events[4].Delta.StopReason != "end_turn" {
+		t.Errorf("event[4] = %+v, want message_delta with stop_reason end_turn", events[4])
+	}
+	if events[5].Type != "message_stop" {
+		t.Errorf("event[5].Type = %q, want message_stop", events[5].Type)
+	}
+}
+
 // helpers
 
 func mustJSON(t *testing.T, v any) string {
